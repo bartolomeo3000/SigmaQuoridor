@@ -327,10 +327,16 @@ def main() -> None:
 
     if args.out_dir and len(values) > 0:
         path = next_cycle_path(args.out_dir)
-        np.savez_compressed(path, states=states.astype(np.float32),
-                            policies=policies.astype(np.float32),
-                            values=values.astype(np.float32),
-                            plies_to_end=plies_to_end.astype(np.float32))
+        # Write under a name neither next_cycle_path() nor train.py's cycle_*.npz
+        # glob matches, then rename: a train.py started concurrently
+        # (cpp_train_loop.py --pipeline) never sees a half-written file.
+        tmp = path + ".tmp"
+        with open(tmp, "wb") as f:
+            np.savez_compressed(f, states=states.astype(np.float32),
+                                policies=policies.astype(np.float32),
+                                values=values.astype(np.float32),
+                                plies_to_end=plies_to_end.astype(np.float32))
+        os.replace(tmp, path)
         print(f"  saved {path}")
 
 
