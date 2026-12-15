@@ -22,10 +22,18 @@ nothing needs to be passed between the two steps beyond those paths.
 
 Example:
     python cpp_train_loop.py --cycles 20 --games 500 --sims 400
+
+--pipeline overlaps the two steps instead of alternating them: self-play for
+cycle i runs at the same time as training on the data up to cycle i-1, so the
+GPU and the CPU cores stay busy together. Self-play then uses weights that are
+one cycle stale (a snapshot of best.pt, deleted when the loop ends), as in
+asynchronous AlphaZero/KataGo setups. --cycles N still means N self-play runs
+and N training runs; the last training run happens after the last self-play.
 """
 
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -40,6 +48,10 @@ def main() -> None:
                    help="number of self-play+train cycles to run")
     p.add_argument("--model-dir", type=str, default=None, metavar="DIR",
                    help=f"override the models dir (default: {os.path.dirname(MODEL_PATH)!r})")
+    p.add_argument("--pipeline", action="store_true",
+                   help="run self-play for cycle i concurrently with training on the data "
+                        "up to cycle i-1 (self-play weights one cycle stale); see the module "
+                        "docstring")
     p.add_argument("--data-dir", type=str, default=None, metavar="DIR",
                    help=f"override the data dir (default: inferred from --model-dir by "
                         f"swapping its 'models_' prefix for 'data_', or {DATA_DIR!r} "
@@ -128,11 +140,10 @@ def main() -> None:
             f"after which this loop can run."
         )
 
-    for cycle in range(args.cycles):
-        print(f"\n{'#' * 70}\n# Cycle {cycle + 1}/{args.cycles}: self-play\n{'#' * 70}")
-        selfplay_cmd = [
+    def selfplay_cmd(model: str, cycle: int) -> list:
+        cmd = [
             sys.executable, "selfplay_cpp.py",
-            "--model", model_path,
+            "--model", model,
             "--out-dir", data_dir,
             "--games", str(args.games),
             "--sims", str(args.sims),
@@ -161,37 +172,101 @@ def main() -> None:
             "--seed", str(args.seed + cycle),
         ]
         if args.pcr_cheap_noise:
-            selfplay_cmd.append("--pcr-cheap-noise")
+            cmd.append("--pcr-cheap-noise")
         if args.bf16:
-            selfplay_cmd.append("--bf16")
+            cmd.append("--bf16")
         if args.compile:
-            selfplay_cmd.append("--compile")
-        t_selfplay = time.perf_counter()
-        subprocess.run(selfplay_cmd, check=True)
-        selfplay_time_s = time.perf_counter() - t_selfplay
+            cmd.append("--compile")
+        return cmd
 
-        print(f"\n{'#' * 70}\n# Cycle {cycle + 1}/{args.cycles}: train\n{'#' * 70}")
+    def train_cmd(selfplay_time_s: float) -> list:
         # Pass the self-play wall time so train.py can record self-play + training
         # in training_stats.csv (self-play ran here, in a separate subprocess, so
         # train.py can't measure it itself).
-        train_cmd = [
+        cmd = [
             sys.executable, "train.py", "--resume", "--train-only", "--cycles", "1",
             "--model-dir", model_dir, "--data-dir", data_dir,
             "--selfplay-time-s", f"{selfplay_time_s:.1f}",
         ]
         if args.train_positions is not None:
-            train_cmd += ["--train-positions", str(args.train_positions)]
+            cmd += ["--train-positions", str(args.train_positions)]
         if args.batch is not None:
-            train_cmd += ["--batch", str(args.batch)]
+            cmd += ["--batch", str(args.batch)]
         if args.lr is not None:
-            train_cmd += ["--lr", str(args.lr)]
+            cmd += ["--lr", str(args.lr)]
         if args.recency_decay is not None:
-            train_cmd += ["--recency-decay", str(args.recency_decay)]
+            cmd += ["--recency-decay", str(args.recency_decay)]
         if args.buffer_cycles is not None:
-            train_cmd += ["--buffer-cycles", str(args.buffer_cycles)]
+            cmd += ["--buffer-cycles", str(args.buffer_cycles)]
         if args.bf16:
-            train_cmd.append("--bf16")
-        subprocess.run(train_cmd, check=True)
+            cmd.append("--bf16")
+        return cmd
+
+    def banner(text: str) -> None:
+        print(f"\n{'#' * 70}\n# {text}\n{'#' * 70}", flush=True)
+
+    if not args.pipeline:
+        for cycle in range(args.cycles):
+            banner(f"Cycle {cycle + 1}/{args.cycles}: self-play")
+            t_selfplay = time.perf_counter()
+            subprocess.run(selfplay_cmd(model_path, cycle), check=True)
+            selfplay_time_s = time.perf_counter() - t_selfplay
+
+            banner(f"Cycle {cycle + 1}/{args.cycles}: train")
+            subprocess.run(train_cmd(selfplay_time_s), check=True)
+        return
+
+    # ── Pipelined loop ───────────────────────────────────────────────────────
+    # Iteration i starts self-play i, trains on the data of self-play i-1 while
+    # it runs, then waits for self-play i. Self-play reads a snapshot of best.pt
+    # rather than best.pt itself, so a training run that finishes while a
+    # self-play process is still loading can never hand it a half-written file.
+    #
+    # training_stats.csv: each row gets, as its self-play time, only the part of
+    # that self-play's wall time that training did not hide (the wait after
+    # training finished). cycle_time_s = train + that wait, so the cumulative
+    # column still adds up to real wall-clock time instead of double-counting
+    # the overlap.
+    snapshot = os.path.join(model_dir, "selfplay_snapshot.pt")
+
+    def refresh_snapshot() -> None:
+        shutil.copy2(model_path, snapshot + ".tmp")
+        os.replace(snapshot + ".tmp", snapshot)
+
+    refresh_snapshot()
+    try:
+        pending_wait_s = None          # exposed self-play time of the not-yet-trained cycle
+        for cycle in range(args.cycles):
+            banner(f"Cycle {cycle + 1}/{args.cycles}: self-play"
+                   + (f" + training on cycle {cycle}'s data" if pending_wait_s is not None else ""))
+            t0 = time.perf_counter()
+            # Self-play tees its full output to runs/logs/selfplay_<timestamp>.log;
+            # keep it off the console so it doesn't interleave with train.py's.
+            sp = subprocess.Popen(selfplay_cmd(snapshot, cycle),
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+            try:
+                if pending_wait_s is not None:
+                    subprocess.run(train_cmd(pending_wait_s), check=True)
+            except BaseException:
+                sp.terminate()
+                sp.wait()
+                raise
+            t_trained = time.perf_counter()
+            rc = sp.wait()
+            if rc != 0:
+                raise subprocess.CalledProcessError(rc, sp.args)
+            pending_wait_s = time.perf_counter() - t_trained
+            refresh_snapshot()
+            print(f"[pipeline] cycle {cycle + 1}: {time.perf_counter() - t0:.0f}s wall, "
+                  f"self-play waited on for {pending_wait_s:.0f}s after training", flush=True)
+
+        if pending_wait_s is not None:
+            banner(f"Cycle {args.cycles}/{args.cycles}: train (last)")
+            subprocess.run(train_cmd(pending_wait_s), check=True)
+    finally:
+        # The snapshot lives in the model dir; don't leave it behind to be committed.
+        if os.path.exists(snapshot):
+            os.remove(snapshot)
 
 
 if __name__ == "__main__":
